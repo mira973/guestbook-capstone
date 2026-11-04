@@ -33,7 +33,8 @@ class Message(BaseModel):
 def index():
     return {
         "message": settings.greeting,
-        "version": "v1.1.0",
+        "version": "v1.2.0",
+        "service": "guestbook",
     }
 
 
