@@ -1,10 +1,41 @@
+import time
 from contextlib import asynccontextmanager
 
 import psycopg
-from fastapi import FastAPI
+import structlog
+from fastapi import FastAPI, HTTPException, Request, Response
+from prometheus_client import (
+    CONTENT_TYPE_LATEST,
+    Counter,
+    Histogram,
+    generate_latest,
+)
 from pydantic import BaseModel
 
 from config import settings
+
+structlog.configure(
+    processors=[
+        structlog.processors.add_log_level,
+        structlog.processors.TimeStamper(fmt="iso"),
+        structlog.processors.JSONRenderer(),
+    ],
+)
+
+logger = structlog.get_logger()
+
+
+REQUESTS = Counter(
+    "http_requests_total",
+    "Total HTTP requests",
+    ["method", "path", "status"],
+)
+
+LATENCY = Histogram(
+    "http_request_duration_seconds",
+    "HTTP request duration in seconds",
+    ["method", "path"],
+)
 
 
 def connect():
@@ -24,6 +55,33 @@ async def lifespan(app: FastAPI):
 app = FastAPI(lifespan=lifespan)
 
 
+@app.middleware("http")
+async def observe_requests(request: Request, call_next):
+    start = time.perf_counter()
+    response = await call_next(request)
+    duration = time.perf_counter() - start
+
+    REQUESTS.labels(
+        request.method,
+        request.url.path,
+        response.status_code,
+    ).inc()
+
+    LATENCY.labels(
+        request.method,
+        request.url.path,
+    ).observe(duration)
+
+    logger.info(
+        "http_request",
+        method=request.method,
+        path=request.url.path,
+        status=response.status_code,
+    )
+
+    return response
+
+
 class Message(BaseModel):
     author: str
     text: str
@@ -39,8 +97,28 @@ def index():
 
 
 @app.get("/health")
-def health():
-    return {"status": "ok"}
+def liveness():
+    return {"status": "alive"}
+
+
+@app.get("/ready")
+def readiness():
+    try:
+        with psycopg.connect(
+            settings.database_url,
+            connect_timeout=2,
+        ) as conn:
+            conn.execute("SELECT 1")
+
+    except psycopg.Error:
+        logger.warning(
+            "readiness_failed",
+            reason="database_unavailable",
+        )
+
+        raise HTTPException(status_code=503, detail="not ready")
+
+    return {"status": "ready"}
 
 
 @app.get("/messages")
@@ -49,6 +127,7 @@ def list_messages():
         rows = conn.execute(
             "SELECT author, text FROM messages ORDER BY id DESC"
         ).fetchall()
+
     return [{"author": author, "text": text} for author, text in rows]
 
 
@@ -59,4 +138,37 @@ def add_message(message: Message):
             "INSERT INTO messages (author, text) VALUES (%s, %s)",
             (message.author, message.text),
         )
+
     return {"ok": True}
+
+class Alert(BaseModel):
+    status: str
+    labels: dict[str, str]
+    annotations: dict[str, str] = {}
+
+
+class AlertmanagerWebhook(BaseModel):
+    status: str
+    alerts: list[Alert]
+
+
+@app.post("/alerts/webhook")
+def alerts_webhook(payload: AlertmanagerWebhook):
+    for alert in payload.alerts:
+        logger.warning(
+            "alert_received",
+            alertname=alert.labels.get("alertname"),
+            severity=alert.labels.get("severity"),
+            status=alert.status,
+            summary=alert.annotations.get("summary"),
+        )
+
+    return {"received": len(payload.alerts)}
+
+
+@app.get("/metrics")
+def metrics():
+    return Response(
+        generate_latest(),
+        media_type=CONTENT_TYPE_LATEST,
+    )
